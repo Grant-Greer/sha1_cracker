@@ -1,13 +1,14 @@
+use indicatif::{ProgressBar, ProgressStyle};
+use rayon::prelude::*;
 use sha1::Digest;
 use std::{
     env,
-    error::Error,
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
+    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
 };
-
-use indicatif::{ProgressBar, ProgressStyle};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -29,6 +30,7 @@ struct Config {
     wordlist_path: String,
     target_hash: Vec<u8>,
     show_progress: bool,
+    use_parallel: bool,
 }
 
 impl Config {
@@ -36,11 +38,14 @@ impl Config {
         args.remove(0);
 
         let show_progress = args.contains(&"--progress".to_string());
-        args.retain(|arg| arg != "--progress");
+        let use_parallel = args.contains(&"--parallel".to_string());
+
+        args.retain(|arg| arg != "--progress" && arg != "--parallel");
 
         if args.len() != 2 {
             return Err(CrackerError::InvalidArguments(
-                "Usage: sha1_cracker [--progress] <wordlist.txt> <sha1_hash>".to_string(),
+                "Usage: sha1_cracker [--progress] [--parallel] <wordlist.txt> <sha1_hash>"
+                    .to_string(),
             ));
         }
 
@@ -58,6 +63,7 @@ impl Config {
             wordlist_path,
             target_hash,
             show_progress,
+            use_parallel,
         })
     }
 }
@@ -73,11 +79,19 @@ fn validate_hash(hash: &str) -> Result<Vec<u8>, CrackerError> {
 }
 
 fn crack_hash(config: &Config) -> Result<Option<String>, CrackerError> {
+    if config.use_parallel {
+        crack_hash_parallel(config)
+    } else {
+        crack_hash_sequential(config)
+    }
+}
+
+fn crack_hash_sequential(config: &Config) -> Result<Option<String>, CrackerError> {
     let file = File::open(&config.wordlist_path)?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::new(&file);
 
     let progress_bar = if config.show_progress {
-        let file_size = file.metadata().unwrap_or_default().len();
+        let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let pb = ProgressBar::new(file_size);
         pb.set_style(
             ProgressStyle::default_bar()
@@ -107,7 +121,7 @@ fn crack_hash(config: &Config) -> Result<Option<String>, CrackerError> {
 
         if let Some(ref pb) = progress_bar {
             pb.set_position(bytes_processed);
-            if passwords_tested % 1000 == 0 {
+            if passwords_tested.is_multiple_of(1000) {
                 pb.set_message(format!("Tested {} passwords", passwords_tested));
             }
         }
@@ -134,12 +148,87 @@ fn crack_hash(config: &Config) -> Result<Option<String>, CrackerError> {
     Ok(None)
 }
 
+fn crack_hash_parallel(config: &Config) -> Result<Option<String>, CrackerError> {
+    let content = std::fs::read_to_string(&config.wordlist_path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len() as u64;
+
+    let progress_bar = if config.show_progress {
+        let pb = ProgressBar::new(total_lines);
+        pb.set_style(
+            ProgressStyle::default_bar()
+            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}")
+            .unwrap()
+            .progress_chars("#>-")
+        );
+        pb.set_message("Searching (parallel)...");
+        Some(pb)
+    } else {
+        None
+    };
+
+    let passwords_tested = Arc::new(AtomicU64::new(0));
+
+    let found_password = lines.par_iter().find_map_any(|&line| {
+        let password = line.trim();
+
+        if password.is_empty() {
+            return None;
+        }
+
+        let current_count = passwords_tested.fetch_add(1, Ordering::Relaxed);
+
+        if let Some(ref pb) = progress_bar
+            && current_count.is_multiple_of(1000)
+        {
+            pb.set_position(current_count);
+            pb.set_message(format!("Tested {} passwords", current_count));
+        }
+        let computed_hash = sha1::Sha1::digest(password.as_bytes());
+
+        if computed_hash.as_slice().ct_eq(&config.target_hash).into() {
+            return Some(password.to_string());
+        }
+
+        None
+    });
+
+    let final_count = passwords_tested.load(Ordering::Relaxed);
+
+    if let Some(ref pb) = progress_bar {
+        if found_password.is_some() {
+            pb.finish_with_message(format!(
+                "Password found after testing {} passwords!",
+                final_count
+            ));
+        } else {
+            pb.finish_with_message(format!(
+                "Completed. Tested {} passwords total.",
+                final_count
+            ));
+        }
+    }
+    Ok(found_password)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_args(env::args().collect())?;
 
     println!("SHA1 Hash Cracker");
     println!("Target hash: {}", hex::encode(&config.target_hash));
     println!("Wordlist: {}", config.wordlist_path);
+    println!(
+        "Mode: {}",
+        if config.use_parallel {
+            "Parallel"
+        } else {
+            "Sequential"
+        }
+    );
+    if config.use_parallel {
+        println!("CPU cores available: {}", rayon::current_num_threads());
+    }
+
     println!();
 
     match crack_hash(&config)? {
@@ -159,4 +248,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_hash_valid() {
+        let hash = "356a192b7913b04c54574d18c28d46e6395428ab";
+        assert!(validate_hash(hash).is_ok());
+    }
+
+    #[test]
+    fn test_validate_hash_invalid_length() {
+        let hash = "356a192b7913b04c54574d18c28d46e6395428a";
+        assert!(matches!(
+            validate_hash(hash),
+            Err(CrackerError::InvalidHashFormat)
+        ));
+    }
+
+    #[test]
+    fn test_validate_hash_invalid_hex() {
+        let hash = "356a192b7913b04c54574d18c28d46e6395428ag";
+        assert!(matches!(
+            validate_hash(hash),
+            Err(CrackerError::InvalidHexEncoding(_))
+        ));
+    }
 }
