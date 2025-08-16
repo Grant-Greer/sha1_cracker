@@ -1,0 +1,11 @@
+[package]
+name = "sha1_cracker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hex = "0.4.3"
+indicatif = "0.18.0"
+sha1 = "0.10.6"
+subtle = "2.6.1"
+thiserror = "2.0.14"
